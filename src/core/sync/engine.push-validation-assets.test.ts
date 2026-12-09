@@ -106,6 +106,127 @@ describe("push: outbox asset", () => {
   });
 });
 
+describe("push: outbox asset keyed to a renamed entry's former path", () => {
+  it("uploads an image pasted into a draft in the same commit that publishes the draft", async () => {
+    const harness = await createHarness();
+    const { remote, store, sync, model, setAssetBytes } = harness;
+    remote.initRepo({ "seed.txt": "seed" });
+    await sync.bootstrap();
+
+    const draft = model.newEntry({ kind: "draft", title: "Doomed Draft", date: "2026-01-05" });
+    const withImage = `${draft.raw}![alt](/assets/2026/01/pasted.png)\n`;
+    await store.upsertEntry(
+      baseEntry({
+        path: draft.path,
+        kind: "draft",
+        workingContent: withImage,
+        title: "Doomed Draft",
+      }),
+    );
+
+    const assetLocalPath = "/local/cache/pasted.png";
+    const assetRepoPath = "content/assets/2026/01/pasted.png";
+    setAssetBytes(assetLocalPath, "fake-png-bytes");
+    await store.addAsset({
+      repoPath: assetRepoPath,
+      localPath: assetLocalPath,
+      entryPath: draft.path,
+      createdAt: harness.clock.value,
+    });
+
+    // What publishing does: the draft's row becomes a tombstone and a new
+    // post row appears at the published path, carrying renamedFrom.
+    const postPath = "content/blog/2026/2026-01-05-doomed-draft.md";
+    const entry = await store.getEntry(draft.path);
+    if (!entry) {
+      throw new Error("test setup");
+    }
+    await store.upsertEntry({ ...entry, dirty: true, deleted: true });
+    await store.upsertEntry(
+      baseEntry({
+        path: postPath,
+        kind: "post",
+        workingContent: withImage,
+        title: "Doomed Draft",
+        renamedFrom: draft.path,
+      }),
+    );
+
+    const result = await sync.push();
+
+    expect(result.committed).toBe(true);
+    expect(remote.readFile(postPath)).toBe(withImage);
+    expect(remote.readFile(assetRepoPath)).toBe("fake-png-bytes");
+    expect(await store.listAssetsFor([draft.path])).toEqual([]);
+
+    const commit = result.commitSha ? await remote.getCommit(result.commitSha) : null;
+    const tree = commit ? await remote.getTreeRecursive(commit.treeSha) : [];
+    expect(tree.map((treeEntry) => treeEntry.path)).toContain(assetRepoPath);
+  });
+
+  it("follows the chain when the entry is retitled after publishing, before any push", async () => {
+    const harness = await createHarness();
+    const { remote, store, sync, model, setAssetBytes } = harness;
+    remote.initRepo({ "seed.txt": "seed" });
+    await sync.bootstrap();
+
+    const draft = model.newEntry({ kind: "draft", title: "Working Title", date: "2026-01-05" });
+    const withImage = `${draft.raw}![alt](/assets/2026/01/pasted.png)\n`;
+    await store.upsertEntry(
+      baseEntry({
+        path: draft.path,
+        kind: "draft",
+        workingContent: withImage,
+        title: "Working Title",
+      }),
+    );
+    const assetLocalPath = "/local/cache/pasted.png";
+    const assetRepoPath = "content/assets/2026/01/pasted.png";
+    setAssetBytes(assetLocalPath, "fake-png-bytes");
+    await store.addAsset({
+      repoPath: assetRepoPath,
+      localPath: assetLocalPath,
+      entryPath: draft.path,
+      createdAt: harness.clock.value,
+    });
+
+    // Publish (draft → A), then retitle A → B before the first push. The asset
+    // is now two hops from the live row: B.renamedFrom=A, A's tombstone →draft.
+    const publishedPath = "content/blog/2026/2026-01-05-working-title.md";
+    const retitledPath = "content/blog/2026/2026-01-05-final-title.md";
+    const draftEntry = await store.getEntry(draft.path);
+    if (!draftEntry) {
+      throw new Error("test setup");
+    }
+    await store.upsertEntry({ ...draftEntry, dirty: true, deleted: true });
+    await store.upsertEntry(
+      baseEntry({
+        path: publishedPath,
+        kind: "post",
+        workingContent: withImage,
+        title: "Working Title",
+        renamedFrom: draft.path,
+        deleted: true,
+      }),
+    );
+    await store.upsertEntry(
+      baseEntry({
+        path: retitledPath,
+        kind: "post",
+        workingContent: withImage,
+        title: "Final Title",
+        renamedFrom: publishedPath,
+      }),
+    );
+
+    const result = await sync.push();
+
+    expect(result.committed).toBe(true);
+    expect(remote.readFile(assetRepoPath)).toBe("fake-png-bytes");
+    expect(await store.listAssetsFor([draft.path])).toEqual([]);
+  });
+});
+
 describe("push: outbox asset for an entry deleted before it was ever pushed", () => {
   it("skips uploading the asset and removes its outbox row instead of leaking it", async () => {
     const harness = await createHarness();

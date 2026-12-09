@@ -6,17 +6,45 @@ import type { EntryRecord, OutboxAsset } from "../store/types";
 import { SyncError } from "./errors";
 import type { SyncDeps } from "./types";
 
+/** Every former path of `entry`, walking renamedFrom back through the
+ *  tombstones of this push. One hop is not enough: publish draft→A then
+ *  retitle A→B before any push, and an asset keyed to the draft path is two
+ *  hops from the live B row (B.renamedFrom → A, A's tombstone.renamedFrom →
+ *  draft). The visited-set check also makes a cyclic chain (A→B→A) terminate
+ *  instead of looping. */
+function formerPaths(entry: EntryRecord, tombstoneRenames: ReadonlyMap<string, string>): string[] {
+  const paths: string[] = [];
+  let path = entry.renamedFrom;
+  while (path !== null && !paths.includes(path)) {
+    paths.push(path);
+    path = tombstoneRenames.get(path) ?? null;
+  }
+  return paths;
+}
+
 /** Gathers outbox assets riding this push: uploads for live entries, plus
- *  the orphaned rows of deleted entries. Assets for a *deleted* entry must
+ *  the orphaned rows of deleted entries. An asset pasted before a rename/
+ *  publish is still keyed to one of the entry's former paths — now
+ *  tombstones — so a live entry's whole rename chain counts among its
+ *  upload keys, not as orphans. Assets for a genuinely *deleted* entry must
  *  never be uploaded (there's no point riding an image blob along with
  *  content that's about to disappear), but their outbox rows still need to
  *  be swept up here — otherwise they're never fetched by either the upload
  *  pass or the cleanup pass again, and leak in local storage forever (see
  *  applySuccessfulPush's removeAsset). */
 async function collectPushAssets(deps: SyncDeps, pushable: readonly EntryRecord[]) {
-  const nonDeletedPaths = pushable.filter((entry) => !entry.deleted).map((entry) => entry.path);
-  const deletedPaths = pushable.filter((entry) => entry.deleted).map((entry) => entry.path);
-  const uploadAssets = await deps.store.listAssetsFor(nonDeletedPaths);
+  const live = pushable.filter((entry) => !entry.deleted);
+  const tombstoneRenames = new Map(
+    pushable
+      .filter((entry) => entry.deleted && entry.renamedFrom !== null)
+      .map((entry) => [entry.path, entry.renamedFrom as string]),
+  );
+  const renamedFromPaths = new Set(live.flatMap((entry) => formerPaths(entry, tombstoneRenames)));
+  const uploadPaths = [...live.map((entry) => entry.path), ...renamedFromPaths];
+  const deletedPaths = pushable
+    .filter((entry) => entry.deleted && !renamedFromPaths.has(entry.path))
+    .map((entry) => entry.path);
+  const uploadAssets = await deps.store.listAssetsFor(uploadPaths);
   const orphanedAssets =
     deletedPaths.length === 0 ? [] : await deps.store.listAssetsFor(deletedPaths);
   return { uploadAssets, assets: [...uploadAssets, ...orphanedAssets] };
